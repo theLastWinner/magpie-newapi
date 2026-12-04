@@ -36,7 +36,6 @@
 // Every function this module exports is called as a plugin by magpie, so only
 // the plugins (and the test-only _internal) are exported.
 
-import { createPublicKey, constants as cryptoConstants, publicEncrypt } from "node:crypto"
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -363,6 +362,40 @@ const iso = (v) => {
 }
 const pct = (used, limit) => (limit > 0 ? (100 * used) / limit : used > 0 ? 100 : 0)
 
+// compact writes a token count short enough for a usage card.
+function compact(n) {
+  const v = (x, unit) => String(Math.round(x * 100) / 100) + unit
+  if (n >= 1e9) return v(n / 1e9, "B")
+  if (n >= 1e6) return v(n / 1e6, "M")
+  if (n >= 1e3) return v(n / 1e3, "K")
+  return String(n)
+}
+
+// usageRows reads /api/data/self, the site's hourly aggregates per model
+// (token_used, cache_read_tokens, count, quota). It needs usage:read on the
+// access token; a site that refuses it only costs the token windows.
+async function usageRows(base, token, userId) {
+  const end = Math.floor(Date.now() / 1000)
+  const since = new Date()
+  since.setDate(1)
+  since.setHours(0, 0, 0, 0)
+  const q = `?start_timestamp=${Math.floor(since.getTime() / 1000)}&end_timestamp=${end}`
+  const data = (await httpJson(base, "/api/data/self" + q, { token, userId, markSignIn: false }))?.data
+  return Array.isArray(data) ? data : []
+}
+
+function sumRows(rows, sinceSec) {
+  const sum = { tokens: 0, cache: 0, count: 0, quota: 0 }
+  for (const r of rows) {
+    if (!(Number(r?.created_at) >= sinceSec)) continue
+    sum.tokens += Number(r.token_used) || 0
+    sum.cache += Number(r.cache_read_tokens) || 0
+    sum.count += Number(r.count) || 0
+    sum.quota += Number(r.quota) || 0
+  }
+  return sum
+}
+
 // savedUserId is the user id the account saved at sign-in, if any.
 function savedUserId(auth) {
   const v = auth?.metadata?.userId
@@ -374,9 +407,18 @@ async function usageOf(client, id, auth, base) {
   const status = (await httpJson(base, "/api/status", { markSignIn: false }))?.data ?? {}
   const perUnit = num(status.quota_per_unit) > 0 ? status.quota_per_unit : 500000
   const rawSymbol = typeof status.custom_currency_symbol === "string" ? status.custom_currency_symbol : ""
-  // "¤" is New API's generic placeholder; a plain "$" reads better than it
-  const symbol = rawSymbol && rawSymbol !== "¤" ? rawSymbol : "$"
-  const money = (units) => symbol + (Math.round((units / perUnit) * 100) / 100).toFixed(2)
+  // The site may display a currency other than the dollar the quota is kept
+  // in: CNY multiplies by `price`, a custom one by its own exchange rate.
+  // "¤" is New API's generic placeholder; a plain "$" reads better than it.
+  const type = String(status.quota_display_type ?? "").toUpperCase()
+  const rate =
+    type === "CNY"
+      ? (num(status.price) ?? num(status.usd_exchange_rate) ?? 1)
+      : type && type !== "USD"
+        ? (num(status.custom_currency_exchange_rate) ?? num(status.price) ?? 1)
+        : 1
+  const symbol = rawSymbol && rawSymbol !== "¤" ? rawSymbol : type === "CNY" ? "¥" : "$"
+  const money = (units) => symbol + (Math.round((units / perUnit) * rate * 100) / 100).toFixed(2)
 
   // the optional access token (metadata.balanceToken) reads the dashboard; the
   // relay key (auth.key) only serves models and cannot read the console API
@@ -397,7 +439,11 @@ async function usageOf(client, id, auth, base) {
   } catch {}
 
   const planTitle = {}
-  for (const p of plans) if (p && p.id !== undefined) planTitle[p.id] = p.title || p.subtitle || ""
+  for (const p of plans) {
+    // the site lists plans as {plan: {id, title}}; a bare {id, title} is taken too
+    const plan = p?.plan ?? p
+    if (plan && plan.id !== undefined) planTitle[plan.id] = plan.title || plan.subtitle || ""
+  }
 
   const now = Date.now()
   const isLive = (sub) => {
@@ -442,6 +488,44 @@ async function usageOf(client, id, auth, base) {
   // A wallet has no cap, so it is not a window: magpie would draw it as a
   // "100% left" bar, which a balance-based site never has. Only `balance` is
   // reported then.
+
+  // Token use, from the site's own hourly aggregates. These windows carry a
+  // display and no share, so magpie never reads them for routing (`aside`).
+  try {
+    const rows = token ? await usageRows(base, token, userId) : []
+    const day = new Date()
+    day.setHours(0, 0, 0, 0)
+    const month = new Date(day)
+    month.setDate(1)
+    const dayStart = Math.floor(day.getTime() / 1000)
+    for (const [name, since] of [["今日 Tokens", day], ["本月 Tokens", month]]) {
+      const sum = sumRows(rows, Math.floor(since.getTime() / 1000))
+      if (!sum.tokens && !sum.count) continue
+      out.windows.push({
+        name,
+        aside: true,
+        display: `${compact(sum.tokens)}（缓存 ${compact(sum.cache)}）· ${money(sum.quota)} · ${sum.count} 次`,
+      })
+    }
+    // today's use per model, the three that took the most tokens
+    const per = new Map()
+    for (const r of rows) {
+      if (!(Number(r?.created_at) >= dayStart)) continue
+      const model = String(r?.model_name ?? "")
+      if (!model) continue
+      const s = per.get(model) ?? { tokens: 0 }
+      s.tokens += Number(r.token_used) || 0
+      per.set(model, s)
+    }
+    const top = [...per.entries()].sort((a, b) => b[1].tokens - a[1].tokens).slice(0, 3)
+    if (top.length) {
+      out.windows.push({
+        name: "今日模型",
+        aside: true,
+        display: top.map(([model, s]) => `${model} ${compact(s.tokens)}`).join(" · "),
+      })
+    }
+  } catch {}
 
   return out
 }

@@ -106,6 +106,34 @@ describe("usage hook", () => {
     assert.equal(win.used, 25)
   })
 
+  it("adds display-only token windows from /api/data/self", async () => {
+    const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: base, balanceToken: "dash-x", name: "acct" } })
+    const h = await NewapiPlugin(s)
+    const u = await h.auth.usage(s.getAuth)
+    const day = u.windows.find((w) => w.name === "今日 Tokens")
+    const month = u.windows.find((w) => w.name === "本月 Tokens")
+    assert.ok(day && month)
+    assert.equal(day.display, "2M（缓存 1M）· $0.24 · 15 次")
+    assert.equal(day.aside, true)
+    assert.equal(day.used, undefined)
+    // per-model use of today, largest first
+    assert.equal(u.windows.find((w) => w.name === "今日模型").display, "gpt-4o 1.5M · claude-3-5-sonnet 500K")
+  })
+
+  it("converts a CNY site's amounts at its own price", async () => {
+    const { server: s2 } = makeServer({ status: { quota_display_type: "CNY", price: 7.3, usd_exchange_rate: 7.3, custom_currency_symbol: "¤" } })
+    const b2 = await listen(s2)
+    try {
+      const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: b2, balanceToken: "dash-x" } })
+      const h = await NewapiPlugin(s)
+      const u = await h.auth.usage(s.getAuth)
+      assert.equal(u.balance, "¥90.52")
+      assert.equal(u.windows.find((w) => w.name === "Pro Plan").display, "¥18.25 / ¥73.00")
+    } finally {
+      s2.close()
+    }
+  })
+
   it("shows only the user name when no access token is saved", async () => {
     const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: base, name: "relay" } })
     const h = await NewapiPlugin(s)
@@ -161,7 +189,7 @@ describe("sign-in (oauth auto callback)", () => {
 })
 
 describe("balance-only sites", () => {
-  it("reports balance and no window (no fake 100% bar)", async () => {
+  it("reports balance and no share window (no fake 100% bar)", async () => {
     const { server: s2 } = makeServer({ noSubs: true })
     const b2 = await listen(s2)
     try {
@@ -169,7 +197,8 @@ describe("balance-only sites", () => {
       const h = await NewapiPlugin(s)
       const u = await h.auth.usage(s.getAuth)
       assert.equal(u.balance, "$12.40")
-      assert.deepEqual(u.windows, [])
+      // only the display-only token windows are left
+      assert.ok(u.windows.every((w) => w.aside === true && w.used === undefined))
       assert.equal(u.plan, "default")
     } finally {
       s2.close()

@@ -48,7 +48,7 @@ export function makeServer(overrides = {}) {
     if (url.pathname === "/api/status") {
       return send(200, {
         success: true,
-        data: { version: "0.9.0", quota_per_unit: QUOTA_PER_UNIT, display_in_currency: true, custom_currency_symbol: "$" },
+        data: { version: "0.9.0", quota_per_unit: QUOTA_PER_UNIT, display_in_currency: true, custom_currency_symbol: "$", ...(state.status ?? {}) },
       })
     }
 
@@ -105,7 +105,19 @@ export function makeServer(overrides = {}) {
 
     if (url.pathname === "/api/subscription/plans") {
       if (!bearer.startsWith("dash-")) return send(401, { success: false, message: "unauthorized" })
-      return send(200, { success: true, data: [{ id: 7, title: "Pro Plan", subtitle: "Monthly" }] })
+      return send(200, { success: true, data: [{ plan: { id: 7, title: "Pro Plan", subtitle: "Monthly" } }] })
+    }
+
+    if (url.pathname === "/api/data/self") {
+      if (!bearer.startsWith("dash-")) return send(401, { success: false, message: "unauthorized" })
+      const now = Math.floor(Date.now() / 1000)
+      return send(200, {
+        success: true,
+        data: [
+          { created_at: now - 60, model_name: "gpt-4o", token_used: 1_500_000, cache_read_tokens: 1_000_000, count: 12, quota: 100_000 },
+          { created_at: now - 120, model_name: "claude-3-5-sonnet", token_used: 500_000, cache_read_tokens: 0, count: 3, quota: 20_000 },
+        ],
+      })
     }
 
     if (url.pathname === "/api/token/" && req.method === "GET") {
